@@ -6,6 +6,8 @@
 #define NCPU			4
 #define PAGESIZE		4096
 
+#define asm			__asm__ __volatile__
+
 typedef unsigned char		byte;
 typedef unsigned long		uint32;
 typedef unsigned long long	uint64;
@@ -19,6 +21,12 @@ typedef unsigned long long	uintptr;
 #define ISR			UART0_REG(2)
 #define LCR			UART0_REG(3)
 #define LSR			UART0_REG(5)
+
+extern void
+machinemodevec(void);
+
+extern void
+supervisormodevec(void);
 
 static void
 uartinit(void)
@@ -46,65 +54,133 @@ uartgetc(void)
 	return RHR;
 }
 
-void
-puts(char *s)
+static void
+print(const char *s)
 {
 	while (*s)
 		uartputc(*s++);
+}
+
+static void
+puts(const char *s)
+{
+	print(s);
 	uartputc('\n');
 }
 
 _Noreturn void
+panic(const char *s)
+{
+	print("panic: ");
+	puts(s);
+	for(;;);
+}
+_Noreturn void
 supervisormodestart(void)
 {
 	uartinit();
+
+	uint64 r;
+	asm("csrr %0,sstatus":"=r"(r));
+	r |= 2; // SIE: supervisor interrupt enable
+	asm("csrw sstatus,%0"::"r"(r));
+
 	puts("ok!");
 	for(;;)
-		__asm__ __volatile__("wfi":::"memory");
+	{
+		asm("wfi":::"memory");
+		uartputc('.');
+	}
 }
 
-_Noreturn void
-machinemodestart(void)
+// called by supervisormodevec
+void
+supervisormodetrap(void)
 {
 	uint64 r;
 
+	asm("csrr %0,scause":"=r"(r));
+
+	if(r == 0x8000000000000001ull)
+	{
+		// ack interrupt
+		asm("csrr %0,sip":"=r"(r));
+		r ^= 2; // clear SSIP bit
+		asm("csrw sip,%0"::"r"(r));
+	}
+	else
+	{
+		panic("unexpected scause");
+	}
+}
+
+_Noreturn void
+machinemodestart(uint64 hartid)
+{
+	uint64 r;
+
+	// set thread pointer to hart id
+	asm("mv tp,%0"::"r"(hartid));
+
+	// set machine mode and supervisor mode interrupt handlers
+	asm("csrw mtvec,%0"::"r"(machinemodevec));
+	asm("csrw stvec,%0"::"r"(supervisormodevec));
+
 	// set MPP (M Previous Privilege) to supervisor mode
-	__asm__ __volatile__("csrr %0,mstatus":"=r"(r));
+	asm("csrr %0,mstatus":"=r"(r));
 	r &= 0xFFFFFFFFFFFFE7FFull;
 	r |= 0x0000000000000800ull;
-	__asm__ __volatile__("csrw mstatus,%0"::"r"(r));
+	asm("csrw mstatus,%0"::"r"(r));
 
 	// set mret return address
-	__asm__ __volatile__("csrw mepc,%0"::"r"((uintptr)supervisormodestart));
+	asm("csrw mepc,%0"::"r"((uintptr)supervisormodestart));
 
 	// disable paging
-	__asm__ __volatile__("csrw satp,0");
+	asm("csrw satp,0");
 
 	// delegate exceptions to supervisor mode
-	__asm__ __volatile__("csrw medeleg,%0"::"r"(0xFFFF));
+	asm("csrw medeleg,%0"::"r"(0xFFFF));
 
 	// delegate interrupts to supervisor mode
-	__asm__ __volatile__("csrw mideleg,%0"::"r"(0xFFFF));
+	asm("csrw mideleg,%0"::"r"(0xFFFF));
 
 	// enable supervisor mode interrupts
-	__asm__ __volatile__("csrr %0,sie":"=r"(r));
+	asm("csrr %0,sie":"=r"(r));
 	r |= 2; // SSIE: software
 	r |= 32; // STIE: timer
 	r |= 512; // SEIE: external
-	__asm__ __volatile__("csrw sie,%0"::"r"(r));
+	asm("csrw sie,%0"::"r"(r));
 
 	// set PMP (Physical Memory Protection) to something really big
-	__asm__ __volatile__("csrw pmpaddr0,%0"::"r"(0x3FFFFFFFFFFFFFull));
+	asm("csrw pmpaddr0,%0"::"r"(0x3FFFFFFFFFFFFFull));
 
 	// PMPCFG0 = RWX + NAPOT + Locked
-	__asm__ __volatile__("csrw pmpcfg0,15");
+	asm("csrw pmpcfg0,15");
 
-	// set thread pointer to hart id
-	__asm__ __volatile__("csrr %0,mhartid":"=r"(r));
-	__asm__ __volatile__("mv tp,%0"::"r"(r));
+	volatile uint64 *clint_mtimecmp = (void *)0x2004000;
+	volatile uint64 *clint_mtime = (void *)0x200BFF8;
+	//uint64 interval = 20*1000*1000; // about 2 seconds
+	uint64 interval = 3*1000*1000; // about .3 seconds
+
+	static uint64 scratch[NCPU][5];
+	scratch[hartid][0] = (uint64)&clint_mtimecmp[hartid];
+	scratch[hartid][1] = interval;
+	asm("csrw mscratch,%0"::"r"(&scratch[hartid]));
+
+	// arm timer
+	clint_mtimecmp[hartid] = *clint_mtime + interval;
+
+	// enable interrupts
+	asm("csrr %0,mstatus":"=r"(r));
+	r |= 8; // MIE: machine mode interrupt enable
+	asm("csrw mstatus,%0"::"r"(r));
+
+	asm("csrr %0,mie":"=r"(r));
+	r |= 128; // MTIE: machine mode timer interrupt enable
+	asm("csrw mie,%0"::"r"(r));
 
 	// switch to supervisor mode
-	__asm__ __volatile__("mret");
+	asm("mret");
 
 	__builtin_unreachable();
 }
