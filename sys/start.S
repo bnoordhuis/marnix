@@ -8,11 +8,11 @@ start:
 	la	a1,stacks
 	add	sp,a0,a1
 	csrr	a0,mhartid
-	j	machinemodestart
+	j	machstart
 
 .align	4
-.globl	machinemodevec
-machinemodevec:
+.globl	machvec
+machvec:
 	csrrw	a0,mscratch,a0
 	sd	a1,16(a0)
 	sd	a2,24(a0)
@@ -34,8 +34,8 @@ machinemodevec:
 // doesn't store x0 because it's immutable (always zero)
 // doesn't store x2 because that's the stack pointer
 .align	4
-.globl	supervisormodevec
-supervisormodevec:
+.globl	kernvec
+kernvec:
 	addi	sp,sp,-240
 	sd	x1,0(sp)
 	sd	x3,8(sp)
@@ -67,7 +67,7 @@ supervisormodevec:
 	sd	x29,216(sp)
 	sd	x30,224(sp)
 	sd	x31,232(sp)
-	jal	supervisormodetrap
+	jal	kerntrap
 	ld	x1,0(sp)
 	ld	x3,8(sp)
 	ld	x4,16(sp)

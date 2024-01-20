@@ -23,10 +23,10 @@ typedef unsigned long long	uintptr;
 #define LSR			UART0_REG(5)
 
 extern void
-machinemodevec(void);
+machvec(void);
 
 extern void
-supervisormodevec(void);
+kernvec(void);
 
 static void
 uartinit(void)
@@ -76,7 +76,7 @@ panic(const char *s)
 	for(;;);
 }
 _Noreturn void
-supervisormodestart(void)
+kernstart(void)
 {
 	uartinit();
 
@@ -93,9 +93,9 @@ supervisormodestart(void)
 	}
 }
 
-// called by supervisormodevec
+// called by kernvec
 void
-supervisormodetrap(void)
+kerntrap(void)
 {
 	uint64 r;
 
@@ -115,7 +115,7 @@ supervisormodetrap(void)
 }
 
 _Noreturn void
-machinemodestart(uint64 hartid)
+machstart(uint64 hartid)
 {
 	uint64 r;
 
@@ -123,8 +123,8 @@ machinemodestart(uint64 hartid)
 	asm("mv tp,%0"::"r"(hartid));
 
 	// set machine mode and supervisor mode interrupt handlers
-	asm("csrw mtvec,%0"::"r"(machinemodevec));
-	asm("csrw stvec,%0"::"r"(supervisormodevec));
+	asm("csrw mtvec,%0"::"r"(machvec));
+	asm("csrw stvec,%0"::"r"(kernvec));
 
 	// set MPP (M Previous Privilege) to supervisor mode
 	asm("csrr %0,mstatus":"=r"(r));
@@ -133,7 +133,7 @@ machinemodestart(uint64 hartid)
 	asm("csrw mstatus,%0"::"r"(r));
 
 	// set mret return address
-	asm("csrw mepc,%0"::"r"((uintptr)supervisormodestart));
+	asm("csrw mepc,%0"::"r"((uintptr)kernstart));
 
 	// disable paging
 	asm("csrw satp,0");
