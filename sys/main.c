@@ -22,6 +22,13 @@ typedef unsigned long long	uintptr;
 #define LCR			UART0_REG(3)
 #define LSR			UART0_REG(5)
 
+#define TIMER_INTERVAL		(3*1000*1000) // about .3 second
+#define CLINT_MTIMECMP		((volatile uint64 *)0x2004000)
+#define CLINT_MTIME		((volatile uint64 *)0x200BFF8)
+
+alignas(4096) char kernstacks[NCPU][PAGESIZE];
+alignas(4096) char machstacks[NCPU][PAGESIZE];
+
 extern void
 machvec(void);
 
@@ -76,7 +83,7 @@ panic(const char *s)
 	for(;;);
 }
 _Noreturn void
-kernstart(void)
+kernstart(uint64 hartid)
 {
 	uartinit();
 
@@ -89,7 +96,7 @@ kernstart(void)
 	for(;;)
 	{
 		asm("wfi":::"memory");
-		uartputc('.');
+		uartputc('.'+hartid);
 	}
 }
 
@@ -123,17 +130,18 @@ machstart(uint64 hartid)
 	asm("mv tp,%0"::"r"(hartid));
 
 	// set machine mode and supervisor mode interrupt handlers
+	asm("csrw mscratch,%0"::"r"(&machstacks[hartid][4096-30*8]));
 	asm("csrw mtvec,%0"::"r"(machvec));
 	asm("csrw stvec,%0"::"r"(kernvec));
+
+	// arm machine mode timer
+	CLINT_MTIMECMP[hartid] = *CLINT_MTIME + TIMER_INTERVAL;
 
 	// set MPP (M Previous Privilege) to supervisor mode
 	asm("csrr %0,mstatus":"=r"(r));
 	r &= 0xFFFFFFFFFFFFE7FFull;
 	r |= 0x0000000000000800ull;
 	asm("csrw mstatus,%0"::"r"(r));
-
-	// set mret return address
-	asm("csrw mepc,%0"::"r"((uintptr)kernstart));
 
 	// disable paging
 	asm("csrw satp,0");
@@ -157,19 +165,6 @@ machstart(uint64 hartid)
 	// PMPCFG0 = RWX + NAPOT + Locked
 	asm("csrw pmpcfg0,15");
 
-	volatile uint64 *clint_mtimecmp = (void *)0x2004000;
-	volatile uint64 *clint_mtime = (void *)0x200BFF8;
-	//uint64 interval = 20*1000*1000; // about 2 seconds
-	uint64 interval = 3*1000*1000; // about .3 seconds
-
-	static uint64 scratch[NCPU][5];
-	scratch[hartid][0] = (uint64)&clint_mtimecmp[hartid];
-	scratch[hartid][1] = interval;
-	asm("csrw mscratch,%0"::"r"(&scratch[hartid]));
-
-	// arm timer
-	clint_mtimecmp[hartid] = *clint_mtime + interval;
-
 	// enable interrupts
 	asm("csrr %0,mstatus":"=r"(r));
 	r |= 8; // MIE: machine mode interrupt enable
@@ -179,10 +174,24 @@ machstart(uint64 hartid)
 	r |= 128; // MTIE: machine mode timer interrupt enable
 	asm("csrw mie,%0"::"r"(r));
 
+	// set mret return address
+	asm("csrw mepc,%0"::"r"(kernstart));
+
 	// switch to supervisor mode
-	asm("mret");
+	asm("csrr a0,mhartid; mret");
 
 	__builtin_unreachable();
 }
 
-alignas(4096) char stacks[NCPU][PAGESIZE];
+// called by machvec
+void
+machtrap(uint64 hartid)
+{
+	// rearm timer
+	CLINT_MTIMECMP[hartid] += TIMER_INTERVAL;
+
+	// raise supervisor interrupt to forward timer tick to kerntrap()
+	asm("csrw sip,2");
+
+	uartputc('+'+hartid);
+}
