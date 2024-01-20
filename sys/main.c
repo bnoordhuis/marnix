@@ -26,6 +26,38 @@ typedef unsigned long long	uintptr;
 #define CLINT_MTIMECMP		((volatile uint64 *)0x2004000)
 #define CLINT_MTIME		((volatile uint64 *)0x200BFF8)
 
+#define CSR(name)					\
+	static inline uint64 r_##name(void)		\
+	{						\
+		uint64 r;				\
+		asm("csrr %0,"#name:"=r"(r));		\
+		return r;				\
+	}						\
+	static inline void w_##name(uint64 r)		\
+	{						\
+		asm("csrw "#name ",%0"::"r"(r));	\
+	}
+
+// machine mode csrs
+CSR(medeleg)
+CSR(mepc)
+CSR(mhartid)
+CSR(mideleg)
+CSR(mie)
+CSR(mscratch)
+CSR(mstatus)
+CSR(mtvec)
+CSR(pmpaddr0)
+CSR(pmpcfg0)
+
+// supervisor mode csrs
+CSR(satp)
+CSR(scause)
+CSR(sie)
+CSR(sip)
+CSR(sstatus)
+CSR(stvec)
+
 alignas(4096) char kernstacks[NCPU][PAGESIZE];
 alignas(4096) char machstacks[NCPU][PAGESIZE];
 
@@ -87,10 +119,7 @@ kernstart(uint64 hartid)
 {
 	uartinit();
 
-	uint64 r;
-	asm("csrr %0,sstatus":"=r"(r));
-	r |= 2; // SIE: supervisor interrupt enable
-	asm("csrw sstatus,%0"::"r"(r));
+	w_sstatus(2 | r_sstatus()); // SIE: supervisor interrupt enable
 
 	puts("ok!");
 	for(;;)
@@ -104,16 +133,10 @@ kernstart(uint64 hartid)
 void
 kerntrap(void)
 {
-	uint64 r;
-
-	asm("csrr %0,scause":"=r"(r));
-
-	if(r == 0x8000000000000001ull)
+	if(r_scause() == 0x8000000000000001ull)
 	{
-		// ack interrupt
-		asm("csrr %0,sip":"=r"(r));
-		r ^= 2; // clear SSIP bit
-		asm("csrw sip,%0"::"r"(r));
+		// ack interrupt, clear SSIP bit
+		w_sip(2 ^ r_sip());
 	}
 	else
 	{
@@ -130,52 +153,47 @@ machstart(uint64 hartid)
 	asm("mv tp,%0"::"r"(hartid));
 
 	// set machine mode and supervisor mode interrupt handlers
-	asm("csrw mscratch,%0"::"r"(&machstacks[hartid][4096-30*8]));
-	asm("csrw mtvec,%0"::"r"(machvec));
-	asm("csrw stvec,%0"::"r"(kernvec));
+	w_mscratch((uint64)&machstacks[hartid][4096-30*8]);
+	w_mtvec((uint64)machvec);
+	w_stvec((uint64)kernvec);
 
 	// arm machine mode timer
 	CLINT_MTIMECMP[hartid] = *CLINT_MTIME + TIMER_INTERVAL;
 
 	// set MPP (M Previous Privilege) to supervisor mode
-	asm("csrr %0,mstatus":"=r"(r));
+	r = r_mstatus();
 	r &= 0xFFFFFFFFFFFFE7FFull;
 	r |= 0x0000000000000800ull;
-	asm("csrw mstatus,%0"::"r"(r));
+	w_mstatus(r);
 
-	// disable paging
-	asm("csrw satp,0");
+	// turn off paging for the moment
+	w_satp(0);
 
 	// delegate exceptions to supervisor mode
-	asm("csrw medeleg,%0"::"r"(0xFFFF));
+	w_medeleg(0xFFFF);
 
 	// delegate interrupts to supervisor mode
-	asm("csrw mideleg,%0"::"r"(0xFFFF));
+	w_mideleg(0xFFFF);
 
 	// enable supervisor mode interrupts
-	asm("csrr %0,sie":"=r"(r));
+	r = r_sie();
 	r |= 2; // SSIE: software
 	r |= 32; // STIE: timer
 	r |= 512; // SEIE: external
-	asm("csrw sie,%0"::"r"(r));
+	w_sie(r);
 
 	// set PMP (Physical Memory Protection) to something really big
-	asm("csrw pmpaddr0,%0"::"r"(0x3FFFFFFFFFFFFFull));
+	w_pmpaddr0(0x3FFFFFFFFFFFFFull);
 
 	// PMPCFG0 = RWX + NAPOT + Locked
-	asm("csrw pmpcfg0,15");
+	w_pmpcfg0(15);
 
-	// enable interrupts
-	asm("csrr %0,mstatus":"=r"(r));
-	r |= 8; // MIE: machine mode interrupt enable
-	asm("csrw mstatus,%0"::"r"(r));
-
-	asm("csrr %0,mie":"=r"(r));
-	r |= 128; // MTIE: machine mode timer interrupt enable
-	asm("csrw mie,%0"::"r"(r));
+	// enable machine mode interrupts
+	w_mstatus(8 | r_mstatus());	// MIE: machine mode interrupt enable
+	w_mie(128 | r_mie());		// MTIE: machine mode timer interrupt enable
 
 	// set mret return address
-	asm("csrw mepc,%0"::"r"(kernstart));
+	w_mepc((uint64)kernstart);
 
 	// switch to supervisor mode
 	asm("csrr a0,mhartid; mret");
@@ -191,7 +209,7 @@ machtrap(uint64 hartid)
 	CLINT_MTIMECMP[hartid] += TIMER_INTERVAL;
 
 	// raise supervisor interrupt to forward timer tick to kerntrap()
-	asm("csrw sip,2");
+	w_sip(2);
 
 	uartputc('+'+hartid);
 }
