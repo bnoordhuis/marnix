@@ -1,17 +1,62 @@
-#include <stdint.h>
 #include <stdalign.h>
+#include <stdarg.h>
 #include <stdatomic.h>
 #include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 
 #define NCPU			4
 #define PAGESIZE		4096
 
 #define asm			__asm__ __volatile__
+#define static_assert		_Static_assert
+
+#define countof(a)		(sizeof(a) / sizeof(*(a)))
+#define endof(a)		((a) + countof(a))
 
 typedef unsigned char		byte;
 typedef unsigned long		uint32;
 typedef unsigned long long	uint64;
-typedef unsigned long long	uintptr;
+
+enum
+{
+	MIE_MSIE		= 8,	// software
+	MIE_MTIE		= 128,	// timer
+	MIE_MEIE		= 2048,	// external
+
+	MSTATUS_MIE		= 8,	// interrupt enable
+
+	SIE_SSIE		= 2,	// software
+	SIE_STIE		= 32,	// timer
+	SIE_SEIE		= 512,	// external
+
+	SIP_SSIP		= 2,
+
+	SSTATUS_SIE		= 2,	// interrupt enable
+	SSTATUS_SPIE		= 32,	// previous privilege mode interrupt enable
+	SSTATUS_SPP		= 256,	// previous privilege mode (0=U, 1=S)
+};
+
+struct regs
+{
+	// x2/sp is last due to how uservec and userret save/restore it
+	union
+	{
+		struct
+		{
+			uint64	x1,x3,x4,x5,x6,x7,x8,x9,x10,x11,x12,x13,x14,x15,x16,x17,x18,x19,x20,x21,x22,x23,x24,x25,x26,x27,x28,x29,x30,x31,x2;
+		};
+		struct
+		{
+			uint64	ra,gp,tp,t0,t1,t2,s0,s1,a0,a1,a2,a3,a4,a5,a6,a7,s2,s3,s4,s5,s6,s7,s8,s9,s10,s11,t3,t4,t5,t6,sp;
+		};
+	};
+};
+
+static_assert(offsetof(struct regs, ra) == offsetof(struct regs, x1));
+static_assert(offsetof(struct regs, sp) == offsetof(struct regs, x2));
+static_assert(offsetof(struct regs, a0) == offsetof(struct regs, x10));
+static_assert(offsetof(struct regs, t6) == offsetof(struct regs, x31));
 
 #define UART0_REG(x)		(*(volatile byte *)(0x10000000+x))
 #define RHR			UART0_REG(0)
@@ -53,19 +98,121 @@ CSR(pmpcfg0)
 // supervisor mode csrs
 CSR(satp)
 CSR(scause)
+CSR(sepc)
 CSR(sie)
 CSR(sip)
+CSR(sscratch)
 CSR(sstatus)
+CSR(stval)
 CSR(stvec)
 
-alignas(4096) char kernstacks[NCPU][PAGESIZE];
-alignas(4096) char machstacks[NCPU][PAGESIZE];
+// each process gets its own userstack through pagetable hacking
+alignas(PAGESIZE) char userstack[PAGESIZE];
+alignas(PAGESIZE) char kernstacks[NCPU][PAGESIZE];
+alignas(PAGESIZE) char machstacks[NCPU][PAGESIZE];
 
 extern void
 machvec(void);
 
 extern void
 kernvec(void);
+
+extern void
+uservec(void);
+
+extern _Noreturn void
+userret(struct regs *r);
+
+void *
+memset(void *p, int c, size_t n)
+{
+	char	*s;
+
+	s = p;
+	while(n--)
+		*s++ = c;
+	return p;
+}
+
+static char *
+hex(char b[static 32], uint64 v)
+{
+	char *p;
+
+	p = &b[17];
+	*--p = '\0';
+	for(; p > b; v /= 16)
+		*--p = "0123456789abcdef"[v & 15];
+
+	return b;
+}
+
+static char *
+dec(char b[static 32], uint64 v)
+{
+	char *p;
+
+	p = b;
+	do
+	{
+		*p++ = '0' + (v % 10);
+		v /= 10;
+	}
+	while (v);
+	*p = '\0';
+
+	return b;
+}
+
+static void
+vsnprintf(char *p, size_t n, const char *fmt, va_list ap)
+{
+	char	*pe, *s, b[32];
+
+	if(n == 0)
+		return;
+
+	pe = &p[n-1];
+	while(p < pe && *fmt)
+	{
+		if(*fmt != '%')
+			goto copychar;
+		switch(*++fmt)
+		{
+		case '\0':
+			goto out;
+		case 'd':
+			s = dec(b, va_arg(ap, uint64));
+			goto copystring;
+		case 'p':
+			s = hex(b, va_arg(ap, uint64));
+			goto copystring;
+		case 's':
+			s = va_arg(ap, char *);
+			goto copystring;
+		copystring:
+			while(p < pe && *s)
+				*p++ = *s++;
+			break;
+		copychar:
+		default:
+			*p++ = *fmt;
+		}
+		fmt++;
+	}
+out:
+	*p = '\0';
+}
+
+static void
+snprintf(char *p, size_t n, const char *fmt, ...)
+{
+	va_list ap;
+
+	va_start(ap, fmt);
+	vsnprintf(p, n, fmt, ap);
+	va_end(ap);
+}
 
 static void
 uartinit(void)
@@ -96,8 +243,29 @@ uartgetc(void)
 static void
 print(const char *s)
 {
-	while (*s)
+	while(*s)
 		uartputc(*s++);
+}
+
+static void
+vprintf(const char *fmt, va_list ap)
+{
+	char s[256];
+
+	vsnprintf(s, sizeof(s), fmt, ap);
+	print(s);
+}
+
+static void
+printf(const char *fmt, ...)
+{
+	va_list ap;
+	char s[256];
+
+	va_start(ap, fmt);
+	vsnprintf(s, sizeof(s), fmt, ap);
+	va_end(ap);
+	print(s);
 }
 
 static void
@@ -108,18 +276,84 @@ puts(const char *s)
 }
 
 _Noreturn void
-panic(const char *s)
+panic(const char *fmt, ...)
 {
+	va_list ap;
+
 	print("panic: ");
-	puts(s);
+	va_start(ap, fmt);
+	vprintf(fmt, ap);
+	va_end(ap);
+	print("\n");
+
 	for(;;);
 }
+
+static bool supervisormode(void)
+{
+	return SSTATUS_SPP & r_sstatus();
+}
+
+// called from uservec with sp pointing inside userstack
+_Noreturn void
+usertrap(struct regs *r)
+{
+	if(8 != r_scause())
+		printf("usertrap sstatus=%p scause=%p stval=%p epc=%p\n", r_sstatus(), r_scause(), r_stval(), r_sepc());
+
+	if(supervisormode())
+		panic("usertrap: not a usermode trap");
+
+	if(8 != r_scause())
+		panic("usertrap: not a system call");
+
+	uartputc('.');
+	//w_sstatus(SSTATUS_SIE | r_sstatus());
+	asm("wfi":::"memory");
+	//w_sstatus(~SSTATUS_SIE & r_sstatus());
+	//w_stvec((uint64)uservec);
+	w_sepc(4 + r_sepc()); // return *after* ecall instruction
+	userret(r);
+}
+
+static _Noreturn void
+userproc0(void)
+{
+	for(;;)
+		asm("ecall":::"memory");
+}
+
 _Noreturn void
 kernstart(uint64 hartid)
 {
-	uartinit();
+	static atomic_bool barrier = ATOMIC_FLAG_INIT;
 
-	w_sstatus(2 | r_sstatus()); // SIE: supervisor interrupt enable
+	if(hartid == 0)
+	{
+		uartinit();
+		atomic_store(&barrier, true);
+	}
+	else
+	{
+		while(!atomic_load(&barrier)); // TODO use IPI + wfi
+	}
+
+	if(hartid == 0)
+	{
+		static alignas(PAGESIZE) char moreuserstack[PAGESIZE];
+		struct regs *r = (void *)&userstack[PAGESIZE-sizeof(*r)];
+		*r = (struct regs){.sp = (uint64)endof(moreuserstack)};
+		w_sscratch((uint64)r);
+		w_sepc((uint64)userproc0);
+		w_stvec((uint64)uservec);
+		uint64 v = r_sstatus();
+		v &= ~SSTATUS_SPP;
+		v |= SSTATUS_SPIE;
+		w_sstatus(v);
+		userret(r);
+	}
+
+	w_sstatus(SSTATUS_SIE | r_sstatus());
 
 	puts("ok!");
 	for(;;)
@@ -133,10 +367,16 @@ kernstart(uint64 hartid)
 void
 kerntrap(void)
 {
+	printf("kerntrap sstatus=%p scause=%p stval=%p epc=%p\n", r_sstatus(), r_scause(), r_stval(), r_sepc());
+
+	// Supervisor Previous Privilege bit should be set
+	if(!supervisormode())
+		panic("kerntrap: not a supervisor trap");
+
+	// supervisor software interupt generated by machine mode timer?
 	if(r_scause() == 0x8000000000000001ull)
 	{
-		// ack interrupt, clear SSIP bit
-		w_sip(2 ^ r_sip());
+		w_sip(~SIP_SSIP & r_sip()); // acknowledge interrupt
 	}
 	else
 	{
@@ -153,7 +393,7 @@ machstart(uint64 hartid)
 	asm("mv tp,%0"::"r"(hartid));
 
 	// set machine mode and supervisor mode interrupt handlers
-	w_mscratch((uint64)&machstacks[hartid][4096-30*8]);
+	w_mscratch((uint64)&machstacks[hartid][PAGESIZE-30*8]);
 	w_mtvec((uint64)machvec);
 	w_stvec((uint64)kernvec);
 
@@ -162,8 +402,8 @@ machstart(uint64 hartid)
 
 	// set MPP (M Previous Privilege) to supervisor mode
 	r = r_mstatus();
-	r &= 0xFFFFFFFFFFFFE7FFull;
-	r |= 0x0000000000000800ull;
+	r &= 0xFFFFFFFFFFFFE7FFull; // mask off MSTATUS_MPP bits
+	r |= 0x0000000000000800ull; // MSTATUS_MPP_S
 	w_mstatus(r);
 
 	// turn off paging for the moment
@@ -175,12 +415,8 @@ machstart(uint64 hartid)
 	// delegate interrupts to supervisor mode
 	w_mideleg(0xFFFF);
 
-	// enable supervisor mode interrupts
-	r = r_sie();
-	r |= 2; // SSIE: software
-	r |= 32; // STIE: timer
-	r |= 512; // SEIE: external
-	w_sie(r);
+	// enable software+timer+external supervisor mode interrupts
+	w_sie(SIE_SSIE | SIE_STIE | SIE_SEIE | r_sie());
 
 	// set PMP (Physical Memory Protection) to something really big
 	w_pmpaddr0(0x3FFFFFFFFFFFFFull);
@@ -189,8 +425,8 @@ machstart(uint64 hartid)
 	w_pmpcfg0(15);
 
 	// enable machine mode interrupts
-	w_mstatus(8 | r_mstatus());	// MIE: machine mode interrupt enable
-	w_mie(128 | r_mie());		// MTIE: machine mode timer interrupt enable
+	w_mstatus(MSTATUS_MIE | r_mstatus());
+	w_mie(MIE_MTIE | r_mie());
 
 	// set mret return address
 	w_mepc((uint64)kernstart);
@@ -209,7 +445,8 @@ machtrap(uint64 hartid)
 	CLINT_MTIMECMP[hartid] += TIMER_INTERVAL;
 
 	// raise supervisor interrupt to forward timer tick to kerntrap()
-	w_sip(2);
+	if(supervisormode())
+		w_sip(SIP_SSIP | r_sip());
 
 	uartputc('+'+hartid);
 }
