@@ -308,10 +308,11 @@ usertrap(struct regs *r)
 		panic("usertrap: not a system call");
 
 	uartputc('.');
-	//w_sstatus(SSTATUS_SIE | r_sstatus());
+	w_stvec((uint64)kernvec);
+	w_sstatus(SSTATUS_SIE | r_sstatus());
 	asm("wfi":::"memory");
-	//w_sstatus(~SSTATUS_SIE & r_sstatus());
-	//w_stvec((uint64)uservec);
+	w_sstatus(~SSTATUS_SIE & r_sstatus());
+	w_stvec((uint64)uservec);
 	w_sepc(4 + r_sepc()); // return *after* ecall instruction
 	userret(r);
 }
