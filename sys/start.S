@@ -190,11 +190,13 @@ uservec:
 	csrrw	a0,sscratch,sp
 	sd	a0,240(sp)
 	mv	a0,sp
+	csrr	a1,sepc
 	j	usertrap
 
 .align	4
 .globl	userret
 userret:
+	csrw	sepc,a1
 	mv	sp,a0
 	ld	x1,0(sp)
 	ld	x3,8(sp)

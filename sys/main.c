@@ -58,6 +58,15 @@ static_assert(offsetof(struct regs, sp) == offsetof(struct regs, x2));
 static_assert(offsetof(struct regs, a0) == offsetof(struct regs, x10));
 static_assert(offsetof(struct regs, t6) == offsetof(struct regs, x31));
 
+struct proc
+{
+	struct proc	*next;
+	struct regs	regs;
+	uint64		pc;
+};
+
+struct proc	procs[2], *P;
+
 #define UART0_REG(x)		(*(volatile byte *)(0x10000000+x))
 #define RHR			UART0_REG(0)
 #define THR			UART0_REG(0)
@@ -106,7 +115,7 @@ CSR(sstatus)
 CSR(stval)
 CSR(stvec)
 
-// each process gets its own userstack through pagetable hacking
+alignas(PAGESIZE) char sysstack[PAGESIZE];
 alignas(PAGESIZE) char userstack[PAGESIZE];
 alignas(PAGESIZE) char kernstacks[NCPU][PAGESIZE];
 alignas(PAGESIZE) char machstacks[NCPU][PAGESIZE];
@@ -121,17 +130,22 @@ extern void
 uservec(void);
 
 extern _Noreturn void
-userret(struct regs *r);
+userret(struct regs *r, uint64 epc);
 
 void *
-memset(void *p, int c, size_t n)
+memcpy(void *d, const void *s, size_t n)
 {
-	char	*s;
+	for (size_t i = 0; i < n; i++)
+		((byte *)d)[i] = ((byte *)s)[i];
+	return d;
+}
 
-	s = p;
-	while(n--)
-		*s++ = c;
-	return p;
+void *
+memset(void *d, int c, size_t n)
+{
+	for (size_t i = 0; i < n; i++)
+		((byte *)d)[i] = c;
+	return d;
 }
 
 static char *
@@ -294,9 +308,15 @@ static bool supervisormode(void)
 	return SSTATUS_SPP & r_sstatus();
 }
 
+static _Noreturn void
+switchto(struct proc *p)
+{
+	userret(&p->regs, p->pc);
+}
+
 // called from uservec with sp pointing inside userstack
 _Noreturn void
-usertrap(struct regs *r)
+usertrap(struct regs *r, uint64 pc)
 {
 	if(8 != r_scause())
 		printf("usertrap sstatus=%p scause=%p stval=%p epc=%p\n", r_sstatus(), r_scause(), r_stval(), r_sepc());
@@ -307,21 +327,37 @@ usertrap(struct regs *r)
 	if(8 != r_scause())
 		panic("usertrap: not a system call");
 
-	uartputc('.');
+	P->regs = *r;
+	P->pc = pc+4; // continue after ecall instruction
+	P = P->next;
+
+	uartputc('.' + P->regs.a0);
 	w_stvec((uint64)kernvec);
 	w_sstatus(SSTATUS_SIE | r_sstatus());
 	asm("wfi":::"memory");
 	w_sstatus(~SSTATUS_SIE & r_sstatus());
 	w_stvec((uint64)uservec);
-	w_sepc(4 + r_sepc()); // return *after* ecall instruction
-	userret(r);
+
+	switchto(P);
 }
 
 static _Noreturn void
-userproc0(void)
+userproc0(uint64 id)
 {
+	register uint64 a0 __asm__("a0") = id;
 	for(;;)
-		asm("ecall":::"memory");
+		asm("ecall"::"r"(a0):"memory");
+}
+
+static void
+newproc(struct proc *p, uint64 id)
+{
+	p->regs = (struct regs)
+	{
+		.a0 = id,
+		.sp = (uint64)endof(userstack),
+	};
+	p->pc = (uint64)userproc0;
 }
 
 _Noreturn void
@@ -341,27 +377,27 @@ kernstart(uint64 hartid)
 
 	if(hartid == 0)
 	{
-		static alignas(PAGESIZE) char moreuserstack[PAGESIZE];
-		struct regs *r = (void *)&userstack[PAGESIZE-sizeof(*r)];
-		*r = (struct regs){.sp = (uint64)endof(moreuserstack)};
-		w_sscratch((uint64)r);
-		w_sepc((uint64)userproc0);
+		procs[0].next = &procs[1];
+		procs[1].next = &procs[0];
+		newproc(&procs[0], 0);
+		newproc(&procs[1], 1);
+		P = &procs[0];
+
+		w_sscratch((uint64)endof(sysstack) - sizeof(struct regs));
 		w_stvec((uint64)uservec);
 		uint64 v = r_sstatus();
 		v &= ~SSTATUS_SPP;
 		v |= SSTATUS_SPIE;
 		w_sstatus(v);
-		userret(r);
+
+		switchto(P);
 	}
 
 	w_sstatus(SSTATUS_SIE | r_sstatus());
 
 	puts("ok!");
 	for(;;)
-	{
 		asm("wfi":::"memory");
-		uartputc('.'+hartid);
-	}
 }
 
 // called by kernvec
@@ -433,7 +469,8 @@ machstart(uint64 hartid)
 	w_mepc((uint64)kernstart);
 
 	// switch to supervisor mode
-	asm("csrr a0,mhartid; mret");
+	register uint64 a0 __asm__("a0") = r_mhartid();
+	asm("mret"::"r"(a0));
 
 	__builtin_unreachable();
 }
