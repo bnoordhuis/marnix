@@ -404,8 +404,6 @@ kernstart(uint64 hartid)
 void
 kerntrap(void)
 {
-	printf("kerntrap sstatus=%p scause=%p stval=%p epc=%p\n", r_sstatus(), r_scause(), r_stval(), r_sepc());
-
 	// Supervisor Previous Privilege bit should be set
 	if(!supervisormode())
 		panic("kerntrap: not a supervisor trap");
@@ -417,7 +415,8 @@ kerntrap(void)
 	}
 	else
 	{
-		panic("unexpected scause");
+		panic("kerntrap: sstatus=%p scause=%p stval=%p epc=%p\n", r_sstatus(), r_scause(), r_stval(), r_sepc());
+
 	}
 }
 
@@ -483,8 +482,7 @@ machtrap(uint64 hartid)
 	CLINT_MTIMECMP[hartid] += TIMER_INTERVAL;
 
 	// raise supervisor interrupt to forward timer tick to kerntrap()
-	if(supervisormode())
-		w_sip(SIP_SSIP | r_sip());
+	w_sip(SIP_SSIP | r_sip());
 
 	uartputc('+'+hartid);
 }
